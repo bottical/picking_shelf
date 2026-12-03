@@ -311,10 +311,8 @@
                 if (row.length < requiredWidth) {
                     throw csvStructureError(index + 1, row.length, '列設定には' + requiredWidth + '列以上が必要です。');
                 }
-                // Unequal widths are safe only if the difference is empty trailing fields.
-                const longer = row.length > expected ? row : rows[0];
-                const commonWidth = Math.min(row.length, expected);
-                if (longer.slice(commonWidth).some(cell => cell.trim())) {
+                // Unmapped trailing fields can be omitted; extra fields must be empty.
+                if (row.slice(expected).some(cell => cell.trim())) {
                     throw csvStructureError(index + 1, row.length, '列数が先頭レコード（' + expected + '列）と一致しません。');
                 }
             });

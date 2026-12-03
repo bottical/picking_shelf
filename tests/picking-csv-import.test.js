@@ -171,6 +171,24 @@ test('reports exclusions once per detail, lists excluded pick numbers, and rende
     assert.match(app.details, /他 3行[\s\S]*B：JAN未設定・数量なし/);
 });
 
+test('accepts both omitted and empty trailing columns when they are unmapped', async () => {
+    const app = setup(basicFormat);
+    await app.import('No,JAN,Qty,Memo\n001,4900000000001,2,\n002,4900000000002,3');
+    assert.deepEqual(app.writes, ['replace', 'update', 'verify']);
+    assert.equal(app.grouped['001'][0].qty, 2);
+    assert.equal(app.grouped['002'][0].qty, 3);
+    assert.match(app.status.innerHTML, /正常完了/);
+});
+
+test('rejects a missing mapped trailing column before Firestore writes', async () => {
+    const app = setup({ ...basicFormat, labelCol: 4 });
+    await app.import('No,JAN,Qty,Memo\n001,4900000000001,2,\n002,4900000000002,3');
+    assert.match(app.status.innerHTML, /中止/);
+    assert.match(app.details, /論理レコード3、3列.*4列以上/);
+    assert.deepEqual(app.writes, []);
+    assert.deepEqual(app.state, app.initialState);
+});
+
 test('blocks malformed CSV before Firestore writes and reenables the import button', async (t) => {
     const header = 'No,JAN,Qty\r\n';
     const cases = [
