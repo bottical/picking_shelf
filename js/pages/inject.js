@@ -26,9 +26,15 @@
         let pendingSlotImportPreview = null;
         let isPickListImporting = false;
 
-        const showImportIntegrityStatus = (html, type) => {
+        const showImportIntegrityStatus = (html, type, details = []) => {
             importIntegrityStatus.className = `alert ${type}`;
             importIntegrityStatus.innerHTML = html;
+            if (details.length) {
+                const summary = document.createElement('div');
+                summary.style.whiteSpace = 'pre-wrap';
+                summary.textContent = details.join('\n');
+                importIntegrityStatus.appendChild(summary);
+            }
         };
 
         const setPickListImporting = (isImporting) => {
@@ -221,6 +227,96 @@
             result.push(current);
             return result.map(v => v.trim());
         }
+
+        const csvStructureError = (recordNo, columnCount, reason) =>
+            new Error('CSV構造異常（検出1件）: 論理レコード' + recordNo + '、' + columnCount + '列。' + reason);
+
+        const decodePickingCsv = (buffer) => {
+            const bytes = new Uint8Array(buffer);
+            const hasUtf8Bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+            try {
+                const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+                console.info('[inject] CSV文字コード:', hasUtf8Bom ? 'UTF-8 BOM' : 'UTF-8');
+                return text;
+            } catch {
+                if (!hasUtf8Bom) {
+                    try {
+                        const text = new TextDecoder('shift_jis', { fatal: true }).decode(bytes);
+                        console.info('[inject] CSV文字コード: Shift-JIS');
+                        return text;
+                    } catch {
+                        // Report the decoding failure without including file contents.
+                    }
+                }
+                throw new Error('CSVをUTF-8またはShift-JISとして読み込めません。文字コードを確認してください。');
+            }
+        };
+
+        // Unlike slot layout CSV, picking CSV can contain multiline quoted cells.
+        const parseCsvText = (text) => {
+            const rows = [];
+            const source = text.replace(/^\uFEFF/, '');
+            let row = [];
+            let cell = '';
+            let quoted = false;
+            let closedQuote = false;
+            const finishRecord = () => {
+                if (row.length || closedQuote || cell.trim()) rows.push([...row, cell]);
+                row = [];
+                cell = '';
+                closedQuote = false;
+            };
+
+            for (let i = 0; i < source.length; i++) {
+                const char = source[i];
+                if (quoted) {
+                    if (char !== '"') {
+                        cell += char;
+                    } else if (source[i + 1] === '"') {
+                        cell += '"';
+                        i++;
+                    } else {
+                        quoted = false;
+                        closedQuote = true;
+                    }
+                } else if (char === ',') {
+                    row.push(cell);
+                    cell = '';
+                    closedQuote = false;
+                } else if (char === '\r' || char === '\n') {
+                    if (char === '\r' && source[i + 1] === '\n') i++;
+                    finishRecord();
+                } else if (char === '"' && !closedQuote && !cell.trim()) {
+                    quoted = true;
+                } else if (char === '"' || (closedQuote && char !== ' ' && char !== '\t')) {
+                    throw csvStructureError(rows.length + 1, row.length + 1, '引用符の位置が不正です。');
+                } else {
+                    cell += char;
+                }
+            }
+            if (quoted) {
+                throw csvStructureError(rows.length + 1, row.length + 1, '引用符が閉じられていません。');
+            }
+            finishRecord();
+            return rows;
+        };
+
+        const validatePickingCsv = (rows, requiredWidth) => {
+            if (!Number.isInteger(requiredWidth) || requiredWidth < 1) {
+                throw new Error('CSVの列設定を確認してください。');
+            }
+            if (!rows.length) throw csvStructureError(1, 0, '読み込めるレコードがありません。');
+            const expected = rows[0].length;
+            rows.forEach((row, index) => {
+                if (row.length < requiredWidth) {
+                    throw csvStructureError(index + 1, row.length, '列設定には' + requiredWidth + '列以上が必要です。');
+                }
+                // Unmapped trailing fields can be omitted; extra fields must be empty.
+                if (row.slice(expected).some(cell => cell.trim())) {
+                    throw csvStructureError(index + 1, row.length, '列数が先頭レコード（' + expected + '列）と一致しません。');
+                }
+            });
+        };
 
         const readTableRowsFromFile = (file) => {
             return new Promise((resolve, reject) => {
@@ -753,25 +849,33 @@
             alert('CSVの列取り込み設定を更新しました。');
         });
 
-        const processImportedRows = async (rows, format, sourceFile = null) => {
+        const processImportedRows = async (rows, format, sourceFile = null, isCsv = false) => {
             const idxPick = format.pickCol - 1;
             const idxJan = format.janCol - 1;
             const idxQty = format.qtyCol - 1;
             const idxLabel = format.labelCol ? format.labelCol - 1 : null;
             const idxProductCode = format.productCodeCol ? format.productCodeCol - 1 : null;
             const idxProductName = format.productNameCol ? format.productNameCol - 1 : null;
-            const targetRows = format.skipHeader ? rows.slice(1) : rows;
+            const maxIdx = Math.max(idxPick, idxJan, idxQty);
+            if (isCsv) {
+                validatePickingCsv(rows, Math.max(maxIdx, idxLabel ?? -1, idxProductCode ?? -1, idxProductName ?? -1) + 1);
+            }
+            const headerRows = format.skipHeader ? 1 : 0;
+            const targetRows = rows.slice(headerRows);
 
-            const aggregatedInject = {};
-            const productInfo = {};
-            const labelVariantsByJan = {};
-            const groupedPick = {};
+            const aggregatedInject = Object.create(null);
+            const productInfo = Object.create(null);
+            const labelVariantsByJan = Object.create(null);
+            const groupedPick = Object.create(null);
+            const sourcePickNos = new Map();
+            const excluded = { noJan: 0, noJanWithQty: 0, noJanInvalidQty: 0, noPickNo: 0 };
+            const warnings = [];
+            const detailLimit = 10;
+            let warningCount = 0;
+            let validRows = 0;
 
-            targetRows.forEach((row) => {
-                const parts = Array.isArray(row)
-                    ? row.map(v => String(v ?? '').trim())
-                    : parseCsvLine(String(row ?? ''));
-                const maxIdx = Math.max(idxPick, idxJan, idxQty);
+            targetRows.forEach((row, index) => {
+                const parts = row.map(v => String(v ?? '').trim());
                 if (parts.length <= maxIdx) return;
 
                 const pickNo = String(parts[idxPick] ?? '').trim();
@@ -786,7 +890,44 @@
                     productName
                 });
 
-                if (!jan || !pickNo) return;
+                if (!jan || !pickNo) {
+                    if (isCsv) {
+                        let reason;
+                        if (!jan) {
+                            const numericQty = Number(qtyRaw);
+                            if (numericQty > 0 || qty > 0) {
+                                excluded.noJanWithQty++;
+                                reason = 'JAN未設定・数量あり';
+                            } else if (numericQty === 0) {
+                                excluded.noJan++;
+                            } else {
+                                excluded.noJanInvalidQty++;
+                                reason = 'JAN未設定・数量が空欄または0ではありません';
+                            }
+                        } else {
+                            excluded.noPickNo++;
+                            reason = 'ピッキングNo.未設定';
+                        }
+                        if (pickNo) {
+                            if (!sourcePickNos.has(pickNo)) sourcePickNos.set(pickNo, new Set());
+                            sourcePickNos.get(pickNo).add(reason || 'JAN未設定・数量なし');
+                        }
+                        if (reason) {
+                            warningCount++;
+                            if (warnings.length < detailLimit) {
+                                warnings.push(
+                                    '論理レコード' + (index + headerRows + 1) +
+                                    ' / ピッキングNo. ' + (pickNo || '空欄') +
+                                    (productCode ? ' / 商品コード ' + productCode : '') +
+                                    ' / 数量 ' + (qtyRaw || '空欄') + ' / ' + reason
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (isCsv && !sourcePickNos.has(pickNo)) sourcePickNos.set(pickNo, new Set());
+                validRows++;
 
                 // Aggregate for Injection validation
                 aggregatedInject[jan] = (aggregatedInject[jan] || 0) + qty;
@@ -803,10 +944,48 @@
                 groupedPick[pickNo].push({ jan, qty, checkedQty: 0, status: 'PENDING', productLabel, productCode, productName });
             });
 
-            if (Object.keys(groupedPick).length === 0) {
+            const expectedPickListCount = Object.keys(groupedPick).length;
+            const skuCount = Object.keys(aggregatedInject).length;
+            const totalQty = Object.values(aggregatedInject).reduce((sum, qty) => sum + Number(qty || 0), 0);
+            const csvDetails = [];
+            let needsReview = false;
+            if (isCsv) {
+                const excludedCount = Object.values(excluded).reduce((sum, count) => sum + count, 0);
+                if (targetRows.length !== validRows + excludedCount) {
+                    throw new Error('CSVの総明細数と有効・除外明細の合計が一致しません。');
+                }
+                const excludedPickNos = [...sourcePickNos].filter(([pickNo]) => !Object.hasOwn(groupedPick, pickNo));
+                needsReview = warningCount > 0 || excludedPickNos.length > 0;
+                csvDetails.push(
+                    'CSV明細数：' + targetRows.length + '行',
+                    'CSV内ピッキングNo.数：' + sourcePickNos.size + '件',
+                    '有効明細数：' + validRows + '行',
+                    '登録対象ピッキングNo.数：' + expectedPickListCount + '件',
+                    'JAN未設定による対象外明細：' + excluded.noJan + '行',
+                    'JAN未設定かつ数量あり：' + excluded.noJanWithQty + '行',
+                    'ピッキングNo.未設定（JANあり）：' + excluded.noPickNo + '行',
+                    '登録対象外ピッキングNo.：' + excludedPickNos.length + '件',
+                    'CSV構造異常：0件'
+                );
+                if (excluded.noJanInvalidQty) {
+                    csvDetails.push('JAN未設定かつその他の数量異常：' + excluded.noJanInvalidQty + '行');
+                }
+                if (warningCount) csvDetails.push('', '⚠ 除外明細', ...warnings);
+                if (warningCount > warnings.length) csvDetails.push('他 ' + (warningCount - warnings.length) + '行');
+                if (excludedPickNos.length) {
+                    csvDetails.push('', '登録対象外ピッキングNo.と理由');
+                    for (const [pickNo, reasons] of excludedPickNos.slice(0, detailLimit)) {
+                        csvDetails.push(pickNo + '：' + [...reasons].join('、'));
+                    }
+                    if (excludedPickNos.length > detailLimit) csvDetails.push('他 ' + (excludedPickNos.length - detailLimit) + '件');
+                }
+            }
+
+            if (expectedPickListCount === 0) {
                 showImportIntegrityStatus(
                     '有効なピッキングデータがありません。列設定とファイル内容を確認してください。',
-                    'error'
+                    'error',
+                    csvDetails
                 );
                 return;
             }
@@ -835,7 +1014,6 @@
             if (needInit) updates.splits = newSplits;
 
             try {
-                const expectedPickListCount = Object.keys(groupedPick).length;
                 showImportIntegrityStatus(
                     'ピッキングデータを保存しています。<br>完了するまで画面を閉じないでください。',
                     'info'
@@ -856,26 +1034,22 @@
                     );
                     return;
                 }
-                const labelWarnings = Object.entries(labelVariantsByJan)
-                    .filter(([, labels]) => labels.size > 1)
-                    .map(([jan, labels]) => `同一JANに複数の商品表示名があります。\nJAN: ${jan}\n${Array.from(labels).map(label => `- ${label}`).join('\n')}\n\n現在仕様ではJAN単位で集約されます。CSV内容を確認してください。`);
-                const warningText = labelWarnings.length ? `\n\n警告:\n${labelWarnings.join('\n\n')}` : '';
+                const labelWarnings = Object.entries(labelVariantsByJan).filter(([, labels]) => labels.size > 1);
                 if (labelWarnings.length) {
-                    console.warn('[inject] 同一JANに複数の商品表示名があります', labelWarnings);
-                    showMessage(`⚠️ 同一JANに複数の商品表示名があります。CSV内容を確認してください。対象: ${labelWarnings.length} JAN`, 'error');
+                    console.warn('[inject] 同一JANに複数の商品表示名があります。対象件数:', labelWarnings.length);
+                    showMessage('⚠️ 同一JANに複数の商品表示名があります。CSV内容を確認してください。対象: ' + labelWarnings.length + ' JAN', 'error');
                 }
                 if (verification.ok) {
-                    const skuCount = Object.keys(aggregatedInject).length;
-                    const totalQty = Object.values(aggregatedInject)
-                        .reduce((sum, qty) => sum + Number(qty || 0), 0);
                     showImportIntegrityStatus(
-                        '<strong>✓ インポート正常完了</strong><br><br>' +
-                        `SKU数：${skuCount.toLocaleString()}品目<br>` +
-                        `総数量：${totalQty.toLocaleString()}個<br>` +
-                        `ピッキングリスト：${verification.actual.toLocaleString()} / ${verification.expected.toLocaleString()}件<br><br>` +
-                        'DBへの登録を確認しました。<br>作業を開始できます。' +
-                        (warningText ? '<br><br>商品表示名に関する警告があります。画面の警告を確認してください。' : ''),
-                        'info'
+                        (needsReview ? '<strong>⚠ インポート完了（要確認）</strong>' : '<strong>✓ インポート正常完了</strong>') +
+                        '<br><br>SKU数：' + skuCount.toLocaleString() + '品目<br>' +
+                        '総数量：' + totalQty.toLocaleString() + '個<br>' +
+                        'ピッキングリスト：' + verification.actual.toLocaleString() + ' / ' + verification.expected.toLocaleString() + '件<br><br>' +
+                        'DBへの登録を確認しました。<br>' +
+                        (needsReview ? '対象明細をご確認ください。' : '作業を開始できます。') +
+                        (labelWarnings.length ? '<br><br>商品表示名に関する警告があります。画面の警告を確認してください。' : ''),
+                        needsReview ? 'error' : 'info',
+                        csvDetails
                     );
                 } else {
                     showImportIntegrityStatus(
@@ -898,6 +1072,7 @@
         };
 
         loadCsvBtn.addEventListener('click', () => {
+            if (isPickListImporting) return;
             if (ensureBaysReady() === null) return;
             const file = document.getElementById('csvFile').files[0];
             if (!file) return alert("ファイルを選択してください");
@@ -943,18 +1118,15 @@
                         return;
                     }
 
-                    const text = e.target.result;
-                    const lines = text.split(/\r?\n/).filter(x => x.trim());
-                    await processImportedRows(lines, format, file);
+                    const rows = parseCsvText(decodePickingCsv(e.target.result));
+                    await processImportedRows(rows, format, file, true);
+                } catch (error) {
+                    showImportIntegrityStatus('<strong>⚠ CSVインポートを中止しました</strong>', 'error', [error.message]);
                 } finally {
                     setPickListImporting(false);
                 }
             };
-            if (isExcel) {
-                reader.readAsArrayBuffer(file);
-            } else {
-                reader.readAsText(file);
-            }
+            reader.readAsArrayBuffer(file);
         });
 
         const closeSlotImportModals = () => {
